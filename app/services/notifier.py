@@ -89,3 +89,47 @@ async def push_to_role(
         n = await push_notification(db, user.id, notif_type, title, content, related_id)
         notifications.append(n)
     return notifications
+
+
+async def push_to_multiple_roles(
+    db: Session,
+    roles: list,
+    notif_type: NotificationType,
+    title: str,
+    content: str,
+    related_id: Optional[int] = None,
+):
+    notifications = []
+    for role in roles:
+        ns = await push_to_role(db, role, notif_type, title, content, related_id)
+        notifications.extend(ns)
+    return notifications
+
+
+async def push_alert_status_update(db: Session, alert_id: int, status: str, extra: Optional[dict] = None):
+    from app.models import HealthAlert
+    alert = db.query(HealthAlert).filter(HealthAlert.id == alert_id).first()
+    if not alert:
+        return
+
+    message = {
+        "type": "alert_status_update",
+        "alert_id": alert_id,
+        "status": status,
+        "urgency": alert.urgency.value,
+        "livestock_id": alert.livestock_id,
+        "updated_at": str(datetime.utcnow()),
+    }
+    if extra:
+        message.update(extra)
+
+    if alert.assigned_vet_id:
+        await manager.send_to_user(alert.assigned_vet_id, message)
+    if alert.escalated_to_id:
+        await manager.send_to_user(alert.escalated_to_id, message)
+
+    from app.models import User
+    managers = db.query(User).filter(User.role == UserRole.FARM_MANAGER).all()
+    breeders = db.query(User).filter(User.role == UserRole.BREEDER).all()
+    for user in managers + breeders:
+        await manager.send_to_user(user.id, message)

@@ -6,7 +6,7 @@ from app.models import (
     Livestock, FeedInventory, FeedingPlan, FeedingInstruction,
 )
 from app.utils.enums import FeedType, FeedingInstructionStatus, UserRole, NotificationType
-from app.services.notifier import push_notification, push_to_role
+from app.services.notifier import push_notification, push_to_role, push_to_multiple_roles
 
 
 def calculate_optimal_plan(
@@ -75,10 +75,13 @@ async def generate_feeding_instructions(
                 )
 
     if insufficient:
-        await push_to_role(
-            db, UserRole.FARM_MANAGER, NotificationType.FEEDING_PLAN_CHANGE,
+        insufficient_detail = "；".join(insufficient)
+        await push_to_multiple_roles(
+            db,
+            [UserRole.FARM_MANAGER, UserRole.PROCUREMENT, UserRole.BREEDER],
+            NotificationType.FEEDING_PLAN_CHANGE,
             "饲料库存不足，喂食指令生成失败",
-            "；".join(insufficient),
+            f"耳标{livestock.ear_tag}的喂食指令生成失败，请尽快补充饲料：\n{insufficient_detail}",
             livestock_id,
         )
         return {
@@ -116,10 +119,26 @@ async def generate_feeding_instructions(
 
     db.commit()
 
-    await push_to_role(
-        db, UserRole.BREEDER, NotificationType.FEEDING_PLAN_CHANGE,
+    feed_detail_lines = []
+    for feed_type, qty in feed_requirements:
+        if qty > 0:
+            feed_detail_lines.append(f"{feed_type.value}: {qty}kg/日")
+    feed_detail = "\n".join(feed_detail_lines)
+
+    success_content = (
+        f"耳标{livestock.ear_tag}的饲养方案已更新：\n"
+        f"品种：{livestock.breed.value} | 日龄：{livestock.age_days}天 | 体重：{livestock.weight}kg\n"
+        f"方案ID：#{plan.id}\n"
+        f"喂食安排：共生成{len(instructions)}条指令（明日早/中/晚各一次）\n"
+        f"饲料用量：\n{feed_detail}"
+    )
+
+    await push_to_multiple_roles(
+        db,
+        [UserRole.FARM_MANAGER, UserRole.BREEDER, UserRole.VET],
+        NotificationType.FEEDING_PLAN_CHANGE,
         f"饲养方案变更 - 耳标{livestock.ear_tag}",
-        f"已根据品种{livestock.breed.value}、日龄{livestock.age_days}天、体重{livestock.weight}kg生成新的喂食指令",
+        success_content,
         livestock_id,
     )
 

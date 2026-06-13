@@ -1,12 +1,18 @@
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
-from app.database import engine, Base, SessionLocal
+from fastapi import FastAPI, Depends
+from sqlalchemy.orm import Session
+from app.database import engine, Base, get_db
 from app.routers import feeding, health, vaccine, slaughter, notification
+from app.services.scheduler import (
+    start_scheduler, get_scheduler_info,
+    trigger_slaughter_prediction_now,
+)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     Base.metadata.create_all(bind=engine)
+    start_scheduler()
     yield
 
 
@@ -46,3 +52,14 @@ def root():
 @app.get("/health-check", tags=["系统"])
 def health_check():
     return {"status": "ok"}
+
+
+@app.get("/scheduler/status", tags=["系统调度"])
+def get_scheduler_status():
+    return get_scheduler_info()
+
+
+@app.post("/scheduler/trigger-slaughter", tags=["系统调度"])
+def trigger_slaughter_now():
+    return trigger_slaughter_prediction_now()
+

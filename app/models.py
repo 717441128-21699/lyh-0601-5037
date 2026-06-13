@@ -220,7 +220,12 @@ class SlaughterPrediction(Base):
     predicted_weight = Column(Float, nullable=False)
     confidence = Column(Float, default=0.0)
     status = Column(SAEnum(SlaughterPredictionStatus), default=SlaughterPredictionStatus.PREDICTED)
+    calculation_date = Column(DateTime, nullable=False)
     calculated_at = Column(DateTime, default=datetime.utcnow)
+
+    __table_args__ = (
+        {"sqlite_autoincrement": True},
+    )
 
     livestock = relationship("Livestock", back_populates="slaughter_predictions")
 

@@ -287,6 +287,7 @@ class SlaughterPredictionOut(BaseModel):
     predicted_weight: float
     confidence: float
     status: SlaughterPredictionStatus
+    calculation_date: datetime
     calculated_at: datetime
 
     class Config:

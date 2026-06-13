@@ -7,7 +7,7 @@ from app.models import (
 from app.utils.enums import (
     HealthCheckResult, AlertUrgency, AlertStatus, UserRole, NotificationType,
 )
-from app.services.notifier import push_notification, push_to_role
+from app.services.notifier import push_notification, push_to_role, push_to_multiple_roles, push_alert_status_update
 
 
 ABNORMAL_THRESHOLDS = {
@@ -114,20 +114,31 @@ async def create_health_alert(
     db.commit()
     db.refresh(alert)
 
+    vet_text = f"已分配给兽医{vet.name}" if vet else "待分配兽医"
+    full_content = (
+        f"{alert.description}\n"
+        f"紧急度：{urgency.value} | {vet_text} | 超时时间：{alert.timeout_hours}小时\n"
+        f"体温：{record.temperature}℃ | 心率：{record.heart_rate}次/分 | 呼吸：{record.respiratory_rate}次/分"
+    )
+
     if vet:
         await push_notification(
             db, vet.id, NotificationType.HEALTH_ALERT,
-            f"健康预警 - {urgency.value}级别",
-            alert.description,
+            f"【{urgency.value.upper()}】健康预警 - {livestock.ear_tag}",
+            full_content,
             alert.id,
         )
 
-    await push_to_role(
-        db, UserRole.FARM_MANAGER, NotificationType.HEALTH_ALERT,
-        f"健康预警通知 - {livestock.ear_tag}",
-        alert.description,
+    await push_to_multiple_roles(
+        db,
+        [UserRole.FARM_MANAGER, UserRole.BREEDER],
+        NotificationType.HEALTH_ALERT,
+        f"【{urgency.value.upper()}】健康预警通知 - {livestock.ear_tag}",
+        full_content,
         alert.id,
     )
+
+    await push_alert_status_update(db, alert.id, AlertStatus.ASSIGNED.value)
 
     return alert
 
@@ -154,13 +165,43 @@ async def escalate_overdue_alerts(db: Session) -> dict:
             alert.escalated_to_id = manager.id if manager else None
             alert.escalated_at = now
 
+            livestock = db.query(Livestock).filter(Livestock.id == alert.livestock_id).first()
+            ear_tag = livestock.ear_tag if livestock else str(alert.livestock_id)
+
+            escalation_content = (
+                f"健康预警工单#{alert.id}已超时{alert.timeout_hours}小时未处理，已升级至场长\n"
+                f"牲畜：{ear_tag} | 紧急度：{alert.urgency.value}\n"
+                f"原分配兽医ID：{alert.assigned_vet_id}\n"
+                f"预警描述：{alert.description}"
+            )
+
             if manager:
                 await push_notification(
                     db, manager.id, NotificationType.ALERT_ESCALATION,
-                    f"预警超时升级 - 耳标{alert.livestock_id}",
-                    f"健康预警工单#{alert.id}已超时{alert.timeout_hours}小时未处理，已升级至场长",
+                    f"【预警升级】超时未处理 - {ear_tag}",
+                    escalation_content,
                     alert.id,
                 )
+
+            if alert.assigned_vet_id:
+                await push_notification(
+                    db, alert.assigned_vet_id, NotificationType.ALERT_ESCALATION,
+                    f"【预警升级】您负责的工单已超时 - {ear_tag}",
+                    escalation_content,
+                    alert.id,
+                )
+
+            await push_to_role(
+                db, UserRole.BREEDER, NotificationType.ALERT_ESCALATION,
+                f"【预警升级】{ear_tag} - 工单已升级到场长",
+                escalation_content,
+                alert.id,
+            )
+
+            await push_alert_status_update(db, alert.id, AlertStatus.ESCALATED.value, {
+                "escalated_to": manager.id if manager else None,
+                "escalation_reason": f"超时{alert.timeout_hours}小时未处理",
+            })
 
             escalated.append(alert)
 
@@ -170,12 +211,49 @@ async def escalate_overdue_alerts(db: Session) -> dict:
     return {"escalated_count": len(escalated), "details": escalated}
 
 
-def resolve_alert(db: Session, alert_id: int) -> Optional[HealthAlert]:
+async def resolve_alert(db: Session, alert_id: int) -> Optional[HealthAlert]:
     alert = db.query(HealthAlert).filter(HealthAlert.id == alert_id).first()
     if not alert:
         return None
+    old_status = alert.status
     alert.status = AlertStatus.RESOLVED
     alert.resolved_at = datetime.utcnow()
     db.commit()
     db.refresh(alert)
+
+    livestock = db.query(Livestock).filter(Livestock.id == alert.livestock_id).first()
+    ear_tag = livestock.ear_tag if livestock else str(alert.livestock_id)
+
+    resolve_content = (
+        f"健康预警工单#{alert_id}已处理完成\n"
+        f"牲畜：{ear_tag} | 紧急度：{alert.urgency.value}\n"
+        f"处理时间：{alert.resolved_at.strftime('%Y-%m-%d %H:%M:%S')}"
+    )
+
+    if alert.assigned_vet_id:
+        await push_notification(
+            db, alert.assigned_vet_id, NotificationType.HEALTH_ALERT,
+            f"【预警处理完成】{ear_tag}",
+            resolve_content,
+            alert.id,
+        )
+    if alert.escalated_to_id:
+        await push_notification(
+            db, alert.escalated_to_id, NotificationType.HEALTH_ALERT,
+            f"【预警处理完成】{ear_tag}",
+            resolve_content,
+            alert.id,
+        )
+
+    await push_to_multiple_roles(
+        db,
+        [UserRole.FARM_MANAGER, UserRole.BREEDER],
+        NotificationType.HEALTH_ALERT,
+        f"【预警处理完成】{ear_tag}",
+        resolve_content,
+        alert.id,
+    )
+
+    await push_alert_status_update(db, alert.id, AlertStatus.RESOLVED.value)
+
     return alert

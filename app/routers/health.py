@@ -97,8 +97,8 @@ def get_alert(alert_id: int, db: Session = Depends(get_db)):
 
 
 @router_alert.put("/{alert_id}/resolve", response_model=HealthAlertOut, summary="处理预警工单")
-def resolve_alert_endpoint(alert_id: int, data: AlertResolveRequest, db: Session = Depends(get_db)):
-    alert = resolve_alert(db, alert_id)
+async def resolve_alert_endpoint(alert_id: int, data: AlertResolveRequest, db: Session = Depends(get_db)):
+    alert = await resolve_alert(db, alert_id)
     if not alert:
         raise HTTPException(status_code=404, detail="预警工单不存在")
     return alert

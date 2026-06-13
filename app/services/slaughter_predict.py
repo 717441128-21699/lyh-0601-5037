@@ -8,7 +8,7 @@ from app.utils.enums import (
     LivestockBreed, LivestockStatus, SlaughterPredictionStatus,
     RestockPlanStatus, UserRole, NotificationType,
 )
-from app.services.notifier import push_to_role
+from app.services.notifier import push_to_role, push_to_multiple_roles
 
 
 TARGET_SLAUGHTER_WEIGHT = {
@@ -24,6 +24,10 @@ GROWTH_CYCLE_DAYS = {
     LivestockBreed.PIG: 180,
     LivestockBreed.CHICKEN: 56,
 }
+
+
+def get_date_only(dt: datetime) -> datetime:
+    return datetime(dt.year, dt.month, dt.day)
 
 
 def predict_slaughter_date(
@@ -56,6 +60,7 @@ def predict_slaughter_date(
 
 
 async def run_daily_slaughter_prediction(db: Session) -> List[SlaughterPrediction]:
+    today = get_date_only(datetime.utcnow())
     active_livestock = (
         db.query(Livestock)
         .filter(Livestock.status == LivestockStatus.ACTIVE)
@@ -63,7 +68,21 @@ async def run_daily_slaughter_prediction(db: Session) -> List[SlaughterPredictio
     )
 
     predictions = []
+    prediction_summaries = []
+
     for livestock in active_livestock:
+        existing = (
+            db.query(SlaughterPrediction)
+            .filter(
+                SlaughterPrediction.livestock_id == livestock.id,
+                SlaughterPrediction.calculation_date >= today,
+                SlaughterPrediction.calculation_date < today + timedelta(days=1),
+            )
+            .first()
+        )
+        if existing:
+            continue
+
         growth_records = (
             db.query(GrowthRecord)
             .filter(GrowthRecord.livestock_id == livestock.id)
@@ -79,19 +98,69 @@ async def run_daily_slaughter_prediction(db: Session) -> List[SlaughterPredictio
             predicted_weight=predicted_weight,
             confidence=confidence,
             status=SlaughterPredictionStatus.PREDICTED,
+            calculation_date=today,
         )
         db.add(prediction)
         predictions.append(prediction)
+        prediction_summaries.append({
+            "ear_tag": livestock.ear_tag,
+            "breed": livestock.breed.value,
+            "predicted_date": predicted_date,
+            "predicted_weight": predicted_weight,
+            "confidence": confidence,
+        })
 
     if predictions:
         db.commit()
         for p in predictions:
             db.refresh(p)
 
+    await send_slaughter_prediction_notifications(db, prediction_summaries)
+
     return predictions
 
 
+async def send_slaughter_prediction_notifications(db: Session, summaries: List[dict]):
+    if not summaries:
+        return
+
+    by_breed = {}
+    for s in summaries:
+        breed = s["breed"]
+        if breed not in by_breed:
+            by_breed[breed] = []
+        by_breed[breed].append(s)
+
+    breed_qty = {k: len(v) for k, v in by_breed.items()}
+    qty_desc = "、".join([f"{k} {v}头" for k, v in breed_qty.items()])
+
+    title = f"出栏预测更新 - 共{len(summaries)}头"
+    content = f"今日出栏预测完成，涉及{qty_desc}。"
+
+    for breed, items in by_breed.items():
+        detail_lines = []
+        for item in items[:5]:
+            detail_lines.append(
+                f"耳标{item['ear_tag']}: 预计{item['predicted_date'].strftime('%Y-%m-%d')}出栏, "
+                f"体重{item['predicted_weight']}kg, 置信度{item['confidence']:.0%}"
+            )
+        if len(items) > 5:
+            detail_lines.append(f"...等{len(items)}头")
+        content += f"\n[{breed}] " + "；".join(detail_lines)
+
+    await push_to_multiple_roles(
+        db,
+        [UserRole.FARM_MANAGER, UserRole.BREEDER, UserRole.VET],
+        NotificationType.SLAUGHTER_PREDICTION,
+        title,
+        content,
+        None,
+    )
+
+
 async def check_restock_needs(db: Session) -> List[RestockPlan]:
+    today = get_date_only(datetime.utcnow())
+
     predictions = (
         db.query(SlaughterPrediction)
         .filter(SlaughterPrediction.status == SlaughterPredictionStatus.PREDICTED)
@@ -119,6 +188,20 @@ async def check_restock_needs(db: Session) -> List[RestockPlan]:
         predicted_qty = len(predictions_by_breed.get(breed, []))
         if predicted_qty < order_qty:
             deficit = order_qty - predicted_qty
+
+            existing_plan = (
+                db.query(RestockPlan)
+                .filter(
+                    RestockPlan.breed == breed,
+                    RestockPlan.created_at >= today,
+                    RestockPlan.created_at < today + timedelta(days=1),
+                    RestockPlan.status.in_([RestockPlanStatus.DRAFT, RestockPlanStatus.APPROVED]),
+                )
+                .first()
+            )
+            if existing_plan:
+                continue
+
             cycle_days = GROWTH_CYCLE_DAYS.get(breed, 200)
             target_date = datetime.utcnow() + timedelta(days=cycle_days)
 
@@ -143,16 +226,12 @@ async def check_restock_needs(db: Session) -> List[RestockPlan]:
             db.refresh(p)
 
         for plan in restock_plans:
-            await push_to_role(
-                db, UserRole.FARM_MANAGER, NotificationType.RESTOCK_PLAN,
+            await push_to_multiple_roles(
+                db,
+                [UserRole.FARM_MANAGER, UserRole.BREEDER, UserRole.PROCUREMENT],
+                NotificationType.RESTOCK_PLAN,
                 f"补栏计划已生成 - {plan.breed.value}",
                 plan.reason,
-                plan.id,
-            )
-            await push_to_role(
-                db, UserRole.BREEDER, NotificationType.SLAUGHTER_PREDICTION,
-                f"出栏预测更新 - {plan.breed.value}",
-                f"预估出栏量{len(predictions_by_breed.get(plan.breed, []))}头，市场订单需求{order_qty}头",
                 plan.id,
             )
 
