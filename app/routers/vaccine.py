@@ -1,5 +1,5 @@
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models import (
@@ -10,12 +10,17 @@ from app.schemas import (
     VaccineRestockRequestCreate, VaccineRestockRequestOut,
     VaccineRestockApprove,
     VaccinationRecordCreate, VaccinationRecordOut,
+    VaccineInventoryLogOut,
 )
 from app.services.vaccine_stock import (
     check_vaccine_stock_and_reorder, approve_restock_request,
     complete_restock, can_dispense_vaccine, dispense_vaccine,
 )
-from app.utils.enums import UserRole, VaccineRequestStatus
+from app.services.inventory_service import (
+    restock_vaccine as svc_restock_vaccine,
+    list_vaccine_logs,
+)
+from app.utils.enums import UserRole, VaccineRequestStatus, InventoryOperationType
 
 router = APIRouter(prefix="/vaccine", tags=["疫苗库存"])
 
@@ -34,9 +39,33 @@ def list_vaccines(db: Session = Depends(get_db)):
     return db.query(VaccineInventory).all()
 
 
+@router.get("/inventory/logs", response_model=List[VaccineInventoryLogOut], summary="查询疫苗库存流水")
+def list_vaccine_logs_endpoint(
+    vaccine_id: Optional[int] = Query(None),
+    operation_type: Optional[InventoryOperationType] = Query(None),
+    limit: int = 100,
+    db: Session = Depends(get_db),
+):
+    return list_vaccine_logs(db, vaccine_id=vaccine_id, operation_type=operation_type, limit=limit)
+
+
 @router.get("/inventory/{vaccine_id}", response_model=VaccineInventoryOut, summary="查询疫苗库存详情")
 def get_vaccine(vaccine_id: int, db: Session = Depends(get_db)):
     vaccine = db.query(VaccineInventory).filter(VaccineInventory.id == vaccine_id).first()
+    if not vaccine:
+        raise HTTPException(status_code=404, detail="疫苗不存在")
+    return vaccine
+
+
+@router.post("/inventory/{vaccine_id}/restock", response_model=VaccineInventoryOut, summary="疫苗补货入库")
+def restock_vaccine_endpoint(
+    vaccine_id: int,
+    quantity_doses: int,
+    operator_id: Optional[int] = None,
+    remark: Optional[str] = None,
+    db: Session = Depends(get_db),
+):
+    vaccine = svc_restock_vaccine(db, vaccine_id, quantity_doses, operator_id=operator_id, remark=remark)
     if not vaccine:
         raise HTTPException(status_code=404, detail="疫苗不存在")
     return vaccine
@@ -77,7 +106,7 @@ async def create_restock_request(data: VaccineRestockRequestCreate, db: Session 
 
 @router_restock.get("/", response_model=List[VaccineRestockRequestOut], summary="查询补货申请列表")
 def list_restock_requests(
-    status: Optional[str] = None,
+    status: Optional[VaccineRequestStatus] = Query(None),
     db: Session = Depends(get_db),
 ):
     query = db.query(VaccineRestockRequest)
@@ -103,9 +132,11 @@ async def approve_request(
 
 @router_restock.put("/{request_id}/complete", summary="补货完成入库并解锁出库")
 async def complete_restock_endpoint(
-    request_id: int, received_doses: int, db: Session = Depends(get_db)
+    request_id: int, received_doses: int,
+    operator_id: Optional[int] = None,
+    db: Session = Depends(get_db),
 ):
-    vaccine = await complete_restock(db, request_id, received_doses)
+    vaccine = await complete_restock(db, request_id, received_doses, operator_id=operator_id)
     if not vaccine:
         raise HTTPException(status_code=400, detail="补货申请不存在或疫苗不存在")
     return {
@@ -127,7 +158,7 @@ async def create_vaccination(data: VaccinationRecordCreate, db: Session = Depend
             raise HTTPException(status_code=400, detail="疫苗出库已锁定，无法接种")
         raise HTTPException(status_code=400, detail="疫苗库存不足，无法接种")
 
-    vaccine = dispense_vaccine(db, data.vaccine_id, 1)
+    vaccine = dispense_vaccine(db, data.vaccine_id, 1, vet_id=data.vet_id, livestock_id=data.livestock_id)
     if not vaccine:
         raise HTTPException(status_code=400, detail="疫苗出库失败")
 

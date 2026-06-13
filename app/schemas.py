@@ -1,11 +1,13 @@
 from datetime import datetime
-from typing import Optional, List
+from typing import Optional, List, Dict, Any
 from pydantic import BaseModel, Field
 from app.utils.enums import (
     LivestockBreed, LivestockStatus, FeedType, HealthCheckResult,
     AlertUrgency, AlertStatus, VaccineRequestStatus,
     SlaughterPredictionStatus, RestockPlanStatus, UserRole,
     NotificationType, FeedingInstructionStatus,
+    FeedingPlanStatus, FeedingPlanChangeType, AlertTimelineAction,
+    InventoryOperationType, TodoStatus, TodoCategory,
 )
 
 
@@ -73,6 +75,23 @@ class FeedInventoryOut(BaseModel):
         from_attributes = True
 
 
+class FeedInventoryLogOut(BaseModel):
+    id: int
+    feed_id: int
+    operation_type: InventoryOperationType
+    quantity_kg: float
+    before_stock_kg: float
+    after_stock_kg: float
+    reference_type: Optional[str] = None
+    reference_id: Optional[int] = None
+    operator_id: Optional[int] = None
+    remark: Optional[str] = None
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
 class VaccineInventoryCreate(BaseModel):
     name: str
     applicable_breed: LivestockBreed
@@ -95,7 +114,26 @@ class VaccineInventoryOut(BaseModel):
         from_attributes = True
 
 
+class VaccineInventoryLogOut(BaseModel):
+    id: int
+    vaccine_id: int
+    operation_type: InventoryOperationType
+    quantity_doses: int
+    before_stock_doses: int
+    after_stock_doses: int
+    locked: bool = False
+    reference_type: Optional[str] = None
+    reference_id: Optional[int] = None
+    operator_id: Optional[int] = None
+    remark: Optional[str] = None
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
 class FeedingPlanCreate(BaseModel):
+    name: Optional[str] = None
     breed: LivestockBreed
     age_days_min: int
     age_days_max: int
@@ -106,10 +144,42 @@ class FeedingPlanCreate(BaseModel):
     daily_mineral_kg: float = 0.0
     daily_premix_kg: float = 0.0
     notes: Optional[str] = None
+    created_by: Optional[int] = None
+
+
+class FeedingPlanUpdate(BaseModel):
+    name: Optional[str] = None
+    age_days_min: Optional[int] = None
+    age_days_max: Optional[int] = None
+    weight_min: Optional[float] = None
+    weight_max: Optional[float] = None
+    daily_roughage_kg: Optional[float] = None
+    daily_concentrate_kg: Optional[float] = None
+    daily_mineral_kg: Optional[float] = None
+    daily_premix_kg: Optional[float] = None
+    notes: Optional[str] = None
+    operator_id: Optional[int] = None
+
+
+class FeedingPlanChangeOut(BaseModel):
+    id: int
+    plan_id: int
+    change_type: FeedingPlanChangeType
+    old_values: Optional[str] = None
+    new_values: Optional[str] = None
+    description: Optional[str] = None
+    operator_id: Optional[int] = None
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
 
 
 class FeedingPlanOut(BaseModel):
     id: int
+    name: Optional[str] = None
+    version: int
+    status: FeedingPlanStatus
     breed: LivestockBreed
     age_days_min: int
     age_days_max: int
@@ -121,9 +191,15 @@ class FeedingPlanOut(BaseModel):
     daily_premix_kg: float
     notes: Optional[str] = None
     created_at: datetime
+    created_by: Optional[int] = None
+    updated_at: datetime
 
     class Config:
         from_attributes = True
+
+
+class FeedingPlanDetailOut(FeedingPlanOut):
+    changes: List[FeedingPlanChangeOut] = []
 
 
 class FeedingInstructionCreate(BaseModel):
@@ -141,6 +217,7 @@ class FeedingInstructionOut(BaseModel):
     scheduled_time: datetime
     status: FeedingInstructionStatus
     plan_id: Optional[int] = None
+    plan_version: Optional[int] = None
     created_at: datetime
     executed_at: Optional[datetime] = None
 
@@ -190,6 +267,20 @@ class HealthRecordDetailOut(HealthRecordOut):
     vaccination_history: List["VaccinationRecordOut"] = []
 
 
+class AlertTimelineOut(BaseModel):
+    id: int
+    alert_id: int
+    action: AlertTimelineAction
+    operator_id: Optional[int] = None
+    from_vet_id: Optional[int] = None
+    to_vet_id: Optional[int] = None
+    details: Optional[str] = None
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
 class HealthAlertOut(BaseModel):
     id: int
     health_record_id: int
@@ -207,6 +298,23 @@ class HealthAlertOut(BaseModel):
 
     class Config:
         from_attributes = True
+
+
+class HealthAlertDetailOut(HealthAlertOut):
+    health_record: Optional[HealthRecordOut] = None
+    timeline: List[AlertTimelineOut] = []
+
+
+class AlertActionRequest(BaseModel):
+    operator_id: int
+    notes: Optional[str] = None
+
+
+class AlertTransferRequest(BaseModel):
+    from_vet_id: int
+    to_vet_id: int
+    operator_id: int
+    reason: Optional[str] = None
 
 
 class VaccinationRecordCreate(BaseModel):
@@ -294,6 +402,24 @@ class SlaughterPredictionOut(BaseModel):
         from_attributes = True
 
 
+class SlaughterSummaryItem(BaseModel):
+    breed: LivestockBreed
+    predicted_count: int
+    total_predicted_weight: float
+    order_required_count: int
+    order_gap: int
+    restock_planned_count: int
+    restock_plans: List[int] = []
+    market_orders: List[int] = []
+
+
+class SlaughterSummaryOut(BaseModel):
+    start_date: datetime
+    end_date: datetime
+    summary: List[SlaughterSummaryItem]
+    predictions: List[SlaughterPredictionOut] = []
+
+
 class MarketOrderCreate(BaseModel):
     breed: LivestockBreed
     required_quantity: int
@@ -313,6 +439,10 @@ class MarketOrderOut(BaseModel):
         from_attributes = True
 
 
+class RestockPlanApprove(BaseModel):
+    approved_by: int
+
+
 class RestockPlanOut(BaseModel):
     id: int
     breed: LivestockBreed
@@ -324,6 +454,51 @@ class RestockPlanOut(BaseModel):
     created_at: datetime
     approved_by: Optional[int] = None
     approved_at: Optional[datetime] = None
+
+    class Config:
+        from_attributes = True
+
+
+class TodoCreate(BaseModel):
+    category: TodoCategory
+    title: str
+    description: Optional[str] = None
+    priority: AlertUrgency = AlertUrgency.MEDIUM
+    related_id: Optional[int] = None
+    assignee_id: Optional[int] = None
+    created_by_id: Optional[int] = None
+    due_date: Optional[datetime] = None
+
+
+class TodoUpdate(BaseModel):
+    status: Optional[TodoStatus] = None
+    assignee_id: Optional[int] = None
+    description: Optional[str] = None
+    priority: Optional[AlertUrgency] = None
+    due_date: Optional[datetime] = None
+
+
+class TodoClose(BaseModel):
+    closed_by_id: int
+    close_remark: Optional[str] = None
+
+
+class TodoOut(BaseModel):
+    id: int
+    category: TodoCategory
+    title: str
+    description: Optional[str] = None
+    status: TodoStatus
+    priority: AlertUrgency
+    related_id: Optional[int] = None
+    assignee_id: Optional[int] = None
+    created_by_id: Optional[int] = None
+    completed_at: Optional[datetime] = None
+    closed_by_id: Optional[int] = None
+    closed_at: Optional[datetime] = None
+    close_remark: Optional[str] = None
+    created_at: datetime
+    due_date: Optional[datetime] = None
 
     class Config:
         from_attributes = True
@@ -345,6 +520,17 @@ class NotificationOut(BaseModel):
 
 class AlertResolveRequest(BaseModel):
     resolution_notes: Optional[str] = None
+
+
+class HealthAlertCreate(BaseModel):
+    livestock_id: int
+    health_record_id: Optional[int] = None
+    assigned_vet_id: Optional[int] = None
+    urgency: AlertUrgency = AlertUrgency.MEDIUM
+    alert_type: Optional[str] = None
+    description: Optional[str] = None
+    symptoms: Optional[str] = None
+    timeout_hours: int = 24
 
 
 class AlertEscalateCheckResult(BaseModel):

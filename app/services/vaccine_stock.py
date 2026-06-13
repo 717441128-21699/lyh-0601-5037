@@ -2,12 +2,18 @@ from datetime import datetime
 from typing import List, Optional
 from sqlalchemy.orm import Session
 from app.models import (
-    VaccineInventory, VaccineRestockRequest, User,
+    VaccineInventory, VaccineRestockRequest, User, VaccineInventoryLog,
 )
 from app.utils.enums import (
     VaccineRequestStatus, UserRole, NotificationType,
+    InventoryOperationType,
 )
 from app.services.notifier import push_notification, push_to_role
+from app.services.inventory_service import (
+    add_vaccine_inventory_log, restock_vaccine as svc_restock_vaccine,
+    lock_vaccine_inventory as svc_lock_vaccine,
+    unlock_vaccine_inventory as svc_unlock_vaccine,
+)
 
 
 async def check_vaccine_stock_and_reorder(db: Session) -> List[VaccineRestockRequest]:
@@ -72,7 +78,12 @@ async def approve_restock_request(
 
         vaccine = db.query(VaccineInventory).filter(VaccineInventory.id == request.vaccine_id).first()
         if vaccine:
-            vaccine.is_locked = True
+            svc_lock_vaccine(
+                db, vaccine.id,
+                reference_type="restock_request",
+                reference_id=request.id,
+                operator_id=approved_by,
+            )
 
         db.commit()
         db.refresh(request)
@@ -101,7 +112,7 @@ async def approve_restock_request(
     return request
 
 
-async def complete_restock(db: Session, request_id: int, received_doses: int) -> Optional[VaccineInventory]:
+async def complete_restock(db: Session, request_id: int, received_doses: int, operator_id: Optional[int] = None) -> Optional[VaccineInventory]:
     request = db.query(VaccineRestockRequest).filter(VaccineRestockRequest.id == request_id).first()
     if not request:
         return None
@@ -110,8 +121,14 @@ async def complete_restock(db: Session, request_id: int, received_doses: int) ->
     if not vaccine:
         return None
 
-    vaccine.stock_doses += received_doses
-    vaccine.is_locked = False
+    before = vaccine.stock_doses
+    vaccine = svc_unlock_vaccine(
+        db, vaccine.id,
+        restock_quantity=received_doses,
+        reference_type="restock_request",
+        reference_id=request.id,
+        operator_id=operator_id,
+    )
     request.status = VaccineRequestStatus.LOCKED
 
     db.commit()
@@ -138,11 +155,25 @@ def can_dispense_vaccine(db: Session, vaccine_id: int, doses: int) -> bool:
     return True
 
 
-def dispense_vaccine(db: Session, vaccine_id: int, doses: int) -> Optional[VaccineInventory]:
+def dispense_vaccine(db: Session, vaccine_id: int, doses: int, operator_id: Optional[int] = None, vet_id: Optional[int] = None, livestock_id: Optional[int] = None) -> Optional[VaccineInventory]:
     vaccine = db.query(VaccineInventory).filter(VaccineInventory.id == vaccine_id).first()
     if not vaccine or vaccine.stock_doses < doses or vaccine.is_locked:
         return None
+    before = vaccine.stock_doses
     vaccine.stock_doses -= doses
+    after = vaccine.stock_doses
+    remark_parts = []
+    if vet_id:
+        remark_parts.append(f"兽医ID#{vet_id}")
+    if livestock_id:
+        remark_parts.append(f"牲畜ID#{livestock_id}")
+    add_vaccine_inventory_log(
+        db, vaccine_id, InventoryOperationType.CONSUME,
+        doses, before, after,
+        reference_type="vaccination",
+        operator_id=operator_id or vet_id,
+        remark="疫苗接种消耗" + ("，" + "、".join(remark_parts) if remark_parts else ""),
+    )
     db.commit()
     db.refresh(vaccine)
     return vaccine

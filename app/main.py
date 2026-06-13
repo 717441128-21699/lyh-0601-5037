@@ -1,11 +1,12 @@
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Depends
-from sqlalchemy.orm import Session
-from app.database import engine, Base, get_db
-from app.routers import feeding, health, vaccine, slaughter, notification
+from fastapi import FastAPI
+from app.database import engine, Base
+from app.routers import feeding, health, vaccine, slaughter, notification, todo
 from app.services.scheduler import (
     start_scheduler, get_scheduler_info,
     trigger_slaughter_prediction_now,
+    trigger_alert_escalation_now,
+    trigger_low_stock_check_now,
 )
 
 
@@ -38,6 +39,7 @@ app.include_router(slaughter.router_order, prefix="/api")
 app.include_router(slaughter.router_restock, prefix="/api")
 app.include_router(notification.router_user, prefix="/api")
 app.include_router(notification.router_notification, prefix="/api")
+app.include_router(todo.router_todo, prefix="/api")
 
 
 @app.get("/", tags=["系统"])
@@ -62,4 +64,14 @@ def get_scheduler_status():
 @app.post("/scheduler/trigger-slaughter", tags=["系统调度"])
 def trigger_slaughter_now():
     return trigger_slaughter_prediction_now()
+
+
+@app.post("/scheduler/trigger-alert-escalation", tags=["系统调度"])
+def trigger_alert_escalation():
+    return trigger_alert_escalation_now()
+
+
+@app.post("/scheduler/trigger-low-stock-check", tags=["系统调度"])
+def trigger_low_stock_check():
+    return trigger_low_stock_check_now()
 

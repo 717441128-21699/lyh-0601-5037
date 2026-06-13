@@ -3,9 +3,11 @@ from typing import List, Optional
 from sqlalchemy.orm import Session
 from app.models import (
     HealthRecord, HealthAlert, Livestock, User, VaccinationRecord,
+    AlertTimeline,
 )
 from app.utils.enums import (
     HealthCheckResult, AlertUrgency, AlertStatus, UserRole, NotificationType,
+    AlertTimelineAction,
 )
 from app.services.notifier import push_notification, push_to_role, push_to_multiple_roles, push_alert_status_update
 
@@ -16,6 +18,28 @@ ABNORMAL_THRESHOLDS = {
     "pig": {"temperature": (38.0, 39.5), "heart_rate": (60, 90), "respiratory_rate": (8, 20)},
     "chicken": {"temperature": (40.5, 42.0), "heart_rate": (250, 350), "respiratory_rate": (15, 30)},
 }
+
+
+def add_timeline(
+    db: Session,
+    alert_id: int,
+    action: AlertTimelineAction,
+    operator_id: Optional[int] = None,
+    from_vet_id: Optional[int] = None,
+    to_vet_id: Optional[int] = None,
+    details: Optional[str] = None,
+) -> AlertTimeline:
+    tl = AlertTimeline(
+        alert_id=alert_id,
+        action=action,
+        operator_id=operator_id,
+        from_vet_id=from_vet_id,
+        to_vet_id=to_vet_id,
+        details=details,
+    )
+    db.add(tl)
+    db.flush()
+    return tl
 
 
 def determine_urgency(livestock: Livestock, record: HealthRecord) -> AlertUrgency:
@@ -111,6 +135,21 @@ async def create_health_alert(
         timeout_hours=timeout_map.get(urgency, 24),
     )
     db.add(alert)
+    db.flush()
+
+    add_timeline(
+        db, alert.id, AlertTimelineAction.CREATED,
+        operator_id=record.vet_id,
+        details=f"创建预警：{urgency.value}",
+    )
+    if vet:
+        add_timeline(
+            db, alert.id, AlertTimelineAction.ASSIGNED,
+            operator_id=record.vet_id,
+            to_vet_id=vet.id,
+            details=f"分配给兽医：{vet.name}",
+        )
+
     db.commit()
     db.refresh(alert)
 
@@ -143,12 +182,187 @@ async def create_health_alert(
     return alert
 
 
+async def create_manual_health_alert(db: Session, data) -> Optional[HealthAlert]:
+    from app.schemas import HealthAlertCreate
+    from app.utils.enums import AlertStatus, AlertTimelineAction
+
+    livestock = db.query(Livestock).filter(Livestock.id == data.livestock_id).first()
+    if not livestock:
+        return None
+
+    vet = None
+    if data.assigned_vet_id:
+        vet = db.query(User).filter(User.id == data.assigned_vet_id).first()
+
+    status = AlertStatus.ASSIGNED if vet else AlertStatus.PENDING
+    alert_type = data.alert_type or "手动上报异常"
+    description = data.description or f"牲畜{livestock.ear_tag}健康异常"
+
+    alert = HealthAlert(
+        health_record_id=data.health_record_id,
+        livestock_id=data.livestock_id,
+        urgency=data.urgency,
+        status=status,
+        alert_type=alert_type,
+        description=description,
+        assigned_vet_id=vet.id if vet else None,
+        timeout_hours=data.timeout_hours,
+    )
+    db.add(alert)
+    db.flush()
+
+    add_timeline(
+        db, alert.id, AlertTimelineAction.CREATED,
+        details=f"手动创建预警：{data.urgency.value} | {description}",
+    )
+    if vet:
+        add_timeline(
+            db, alert.id, AlertTimelineAction.ASSIGNED,
+            to_vet_id=vet.id,
+            details=f"分配给兽医：{vet.name}",
+        )
+
+    db.commit()
+    db.refresh(alert)
+
+    full_content = (
+        f"{description}\n"
+        f"紧急度：{data.urgency.value} | 状态：{status.value} | 超时：{data.timeout_hours}小时\n"
+    )
+    if data.symptoms:
+        full_content += f"症状：{data.symptoms}\n"
+    if vet:
+        full_content += f"已分配给兽医：{vet.name}"
+    else:
+        full_content += "待分配兽医"
+
+    if vet:
+        await push_notification(
+            db, vet.id, NotificationType.HEALTH_ALERT,
+            f"【{data.urgency.value.upper()}】健康预警 - {livestock.ear_tag}",
+            full_content, alert.id,
+        )
+
+    await push_to_multiple_roles(
+        db, [UserRole.FARM_MANAGER, UserRole.BREEDER],
+        NotificationType.HEALTH_ALERT,
+        f"【{data.urgency.value.upper()}】健康预警通知 - {livestock.ear_tag}",
+        full_content, alert.id,
+    )
+
+    await push_alert_status_update(db, alert.id, status.value)
+    return alert
+
+
+def get_alert_detail(db: Session, alert_id: int) -> Optional[HealthAlert]:
+        return db.query(HealthAlert).filter(HealthAlert.id == alert_id).first()
+
+
+async def accept_alert(db: Session, alert_id: int, vet_id: int) -> Optional[HealthAlert]:
+    alert = db.query(HealthAlert).filter(HealthAlert.id == alert_id).first()
+    if not alert:
+        return None
+    if alert.status in (AlertStatus.RESOLVED, AlertStatus.ESCALATED):
+        return alert
+
+    if alert.assigned_vet_id != vet_id:
+        return None
+
+    alert.status = AlertStatus.IN_PROGRESS
+    add_timeline(
+        db, alert.id, AlertTimelineAction.ACCEPTED,
+        operator_id=vet_id,
+        details=f"兽医接单处理",
+    )
+    db.commit()
+    db.refresh(alert)
+
+    await push_alert_status_update(db, alert.id, AlertStatus.IN_PROGRESS.value, {
+        "action": "accepted",
+        "accepted_by": vet_id,
+    })
+    return alert
+
+
+async def start_processing_alert(db: Session, alert_id: int, vet_id: int, notes: Optional[str] = None) -> Optional[HealthAlert]:
+    alert = db.query(HealthAlert).filter(HealthAlert.id == alert_id).first()
+    if not alert:
+        return None
+    if alert.status == AlertStatus.RESOLVED:
+        return alert
+
+    alert.status = AlertStatus.IN_PROGRESS
+    add_timeline(
+        db, alert.id, AlertTimelineAction.IN_PROGRESS,
+        operator_id=vet_id,
+        details=notes or "开始处理",
+    )
+    db.commit()
+    db.refresh(alert)
+
+    await push_alert_status_update(db, alert.id, AlertStatus.IN_PROGRESS.value, {
+        "action": "processing",
+        "notes": notes,
+    })
+    return alert
+
+
+async def transfer_alert(db: Session, alert_id: int, from_vet_id: int, to_vet_id: int, operator_id: Optional[int] = None, reason: Optional[str] = None) -> Optional[HealthAlert]:
+    alert = db.query(HealthAlert).filter(HealthAlert.id == alert_id).first()
+    if not alert:
+        return None
+    if alert.status == AlertStatus.RESOLVED:
+        return alert
+
+    to_vet = db.query(User).filter(User.id == to_vet_id).first()
+    if not to_vet or to_vet.role != UserRole.VET:
+        return None
+
+    old_vet_id = alert.assigned_vet_id
+    alert.assigned_vet_id = to_vet_id
+    alert.status = AlertStatus.TRANSFERRED
+
+    add_timeline(
+        db, alert.id, AlertTimelineAction.TRANSFERRED,
+        operator_id=operator_id or from_vet_id,
+        from_vet_id=old_vet_id,
+        to_vet_id=to_vet_id,
+        details=reason or f"转派到兽医{to_vet.name}",
+    )
+    db.commit()
+    db.refresh(alert)
+
+    livestock = db.query(Livestock).filter(Livestock.id == alert.livestock_id).first()
+    ear_tag = livestock.ear_tag if livestock else str(alert.livestock_id)
+
+    transfer_content = (
+        f"预警工单#{alert_id}已转派\n"
+        f"牲畜：{ear_tag} | 紧急度：{alert.urgency.value}\n"
+        f"由兽医ID#{from_vet_id} 转派至 兽医{to_vet.name}\n"
+        f"原因：{reason or '工作安排调整'}"
+    )
+
+    await push_notification(
+        db, to_vet_id, NotificationType.HEALTH_ALERT,
+        f"【预警转派】{ear_tag} - 您收到转派工单",
+        transfer_content,
+        alert.id,
+    )
+    await push_alert_status_update(db, alert.id, AlertStatus.TRANSFERRED.value, {
+        "action": "transferred",
+        "from_vet": from_vet_id,
+        "to_vet": to_vet_id,
+    })
+    return alert
+
+
 async def escalate_overdue_alerts(db: Session) -> dict:
     now = datetime.utcnow()
     overdue_alerts = (
         db.query(HealthAlert)
         .filter(
-            HealthAlert.status.in_([AlertStatus.ASSIGNED, AlertStatus.PENDING]),
+            HealthAlert.status.in_([
+                AlertStatus.ASSIGNED, AlertStatus.PENDING, AlertStatus.IN_PROGRESS, AlertStatus.TRANSFERRED]),
             HealthAlert.urgency.in_([AlertUrgency.LOW, AlertUrgency.MEDIUM, AlertUrgency.HIGH, AlertUrgency.CRITICAL]),
         )
         .all()
@@ -157,13 +371,20 @@ async def escalate_overdue_alerts(db: Session) -> dict:
     escalated = []
     for alert in overdue_alerts:
         deadline = alert.created_at + timedelta(hours=alert.timeout_hours)
-        if now > deadline and alert.status != AlertStatus.ESCALATED:
+        if now > deadline and alert.status not in (AlertStatus.ESCALATED, AlertStatus.RESOLVED):
             farm_managers = db.query(User).filter(User.role == UserRole.FARM_MANAGER).all()
             manager = farm_managers[0] if farm_managers else None
 
             alert.status = AlertStatus.ESCALATED
             alert.escalated_to_id = manager.id if manager else None
             alert.escalated_at = now
+
+            add_timeline(
+                db, alert.id, AlertTimelineAction.ESCALATED,
+                operator_id=manager.id if manager else None,
+                to_vet_id=manager.id if manager else None,
+                details=f"超时{alert.timeout_hours}小时未处理，升级至场长",
+            )
 
             livestock = db.query(Livestock).filter(Livestock.id == alert.livestock_id).first()
             ear_tag = livestock.ear_tag if livestock else str(alert.livestock_id)
@@ -211,13 +432,19 @@ async def escalate_overdue_alerts(db: Session) -> dict:
     return {"escalated_count": len(escalated), "details": escalated}
 
 
-async def resolve_alert(db: Session, alert_id: int) -> Optional[HealthAlert]:
+async def resolve_alert(db: Session, alert_id: int, resolver_id: Optional[int] = None, resolution_notes: Optional[str] = None) -> Optional[HealthAlert]:
     alert = db.query(HealthAlert).filter(HealthAlert.id == alert_id).first()
     if not alert:
         return None
     old_status = alert.status
     alert.status = AlertStatus.RESOLVED
     alert.resolved_at = datetime.utcnow()
+
+    add_timeline(
+        db, alert.id, AlertTimelineAction.RESOLVED,
+        operator_id=resolver_id,
+        details=resolution_notes or "处理完成",
+    )
     db.commit()
     db.refresh(alert)
 
@@ -227,7 +454,9 @@ async def resolve_alert(db: Session, alert_id: int) -> Optional[HealthAlert]:
     resolve_content = (
         f"健康预警工单#{alert_id}已处理完成\n"
         f"牲畜：{ear_tag} | 紧急度：{alert.urgency.value}\n"
-        f"处理时间：{alert.resolved_at.strftime('%Y-%m-%d %H:%M:%S')}"
+        f"处理人ID：{resolver_id}\n"
+        f"处理时间：{alert.resolved_at.strftime('%Y-%m-%d %H:%M:%S')}\n"
+        f"处理备注：{resolution_notes or '无'}"
     )
 
     if alert.assigned_vet_id:
@@ -254,6 +483,25 @@ async def resolve_alert(db: Session, alert_id: int) -> Optional[HealthAlert]:
         alert.id,
     )
 
-    await push_alert_status_update(db, alert.id, AlertStatus.RESOLVED.value)
+    await push_alert_status_update(db, alert.id, AlertStatus.RESOLVED.value, {
+        "resolver_id": resolver_id,
+        "resolution_notes": resolution_notes,
+    })
 
     return alert
+
+
+def list_alerts(db: Session,
+    status: Optional[AlertStatus] = None,
+    vet_id: Optional[int] = None,
+    urgency: Optional[AlertUrgency] = None,
+    limit: int = 100,
+) -> List[HealthAlert]:
+    query = db.query(HealthAlert)
+    if status:
+        query = query.filter(HealthAlert.status == status)
+    if vet_id:
+        query = query.filter(HealthAlert.assigned_vet_id == vet_id)
+    if urgency:
+        query = query.filter(HealthAlert.urgency == urgency)
+    return query.order_by(HealthAlert.created_at.desc()).limit(limit).all()

@@ -1,14 +1,15 @@
 from datetime import datetime, timedelta
-from typing import List, Optional, Tuple
+from typing import List, Optional, Tuple, Dict, Any
 from sqlalchemy.orm import Session
 from app.models import (
-    Livestock, GrowthRecord, SlaughterPrediction, MarketOrder, RestockPlan, User,
+    Livestock, GrowthRecord, SlaughterPrediction, MarketOrder, RestockPlan, User, Todo,
 )
 from app.utils.enums import (
     LivestockBreed, LivestockStatus, SlaughterPredictionStatus,
     RestockPlanStatus, UserRole, NotificationType,
+    TodoCategory, TodoStatus, AlertUrgency,
 )
-from app.services.notifier import push_to_role, push_to_multiple_roles
+from app.services.notifier import push_to_role, push_to_multiple_roles, push_notification
 
 
 TARGET_SLAUGHTER_WEIGHT = {
@@ -236,3 +237,174 @@ async def check_restock_needs(db: Session) -> List[RestockPlan]:
             )
 
     return restock_plans
+
+
+def get_slaughter_summary(
+    db: Session,
+    start_date: Optional[datetime] = None,
+    end_date: Optional[datetime] = None,
+    breed: Optional[LivestockBreed] = None,
+) -> Dict[str, Any]:
+    today = datetime.utcnow()
+    if not start_date:
+        start_date = today
+    if not end_date:
+        end_date = today + timedelta(days=365)
+
+    predictions = (
+        db.query(SlaughterPrediction)
+        .filter(
+            SlaughterPrediction.predicted_date >= get_date_only(start_date),
+            SlaughterPrediction.predicted_date < get_date_only(end_date) + timedelta(days=1),
+        )
+        .all()
+    )
+    if breed:
+        predictions = [p for p in predictions if (
+            db.query(Livestock).filter(Livestock.id == p.livestock_id).first()
+        ).breed == breed]
+
+    pred_by_breed: Dict = {}
+    pred_ids = []
+    for p in predictions:
+        pred_ids.append(p.id)
+        lv = db.query(Livestock).filter(Livestock.id == p.livestock_id).first()
+        if not lv:
+            continue
+        if lv.breed not in pred_by_breed:
+            pred_by_breed[lv.breed] = {"count": 0, "weight": 0.0, "predictions": []}
+        pred_by_breed[lv.breed]["count"] += 1
+        pred_by_breed[lv.breed]["weight"] += p.predicted_weight
+        pred_by_breed[lv.breed]["predictions"].append(p.id)
+
+    orders = (
+        db.query(MarketOrder)
+        .filter(
+            MarketOrder.required_by_date >= start_date,
+            MarketOrder.required_by_date <= end_date,
+        )
+        .all()
+    )
+    if breed:
+        orders = [o for o in orders if o.breed == breed]
+
+    orders_by_breed: Dict = {}
+    for o in orders:
+        if o.breed not in orders_by_breed:
+            orders_by_breed[o.breed] = {"required": 0, "orders": []}
+        orders_by_breed[o.breed]["required"] += (o.required_quantity - o.fulfilled_quantity)
+        orders_by_breed[o.breed]["orders"].append(o.id)
+
+    restock_plans = (
+        db.query(RestockPlan)
+        .filter(
+            RestockPlan.target_date >= start_date,
+            RestockPlan.target_date <= end_date,
+        )
+        .all()
+    )
+    if breed:
+        restock_plans = [rp for rp in restock_plans if rp.breed == breed]
+
+    plans_by_breed: Dict = {}
+    for rp in restock_plans:
+        if rp.breed not in plans_by_breed:
+            plans_by_breed[rp.breed] = {"quantity": 0, "plans": []}
+        plans_by_breed[rp.breed]["quantity"] += rp.quantity
+        plans_by_breed[rp.breed]["plans"].append(rp.id)
+
+    all_breeds = set(list(pred_by_breed.keys()) + list(orders_by_breed.keys()) + list(plans_by_breed.keys()))
+
+    summary = []
+    from app.schemas import SlaughterSummaryItem
+    for b in all_breeds:
+        pred = pred_by_breed.get(b, {"count": 0, "weight": 0.0})
+        ord = orders_by_breed.get(b, {"required": 0, "orders": []})
+        plan = plans_by_breed.get(b, {"quantity": 0, "plans": []})
+        order_gap = max(0, ord["required"] - pred["count"])
+        summary.append({
+            "breed": b.value,
+            "predicted_count": pred["count"],
+            "total_predicted_weight": round(pred["weight"], 2),
+            "order_required_count": ord["required"],
+            "order_gap": order_gap,
+            "restock_planned_count": plan["quantity"],
+            "restock_plans": plan["plans"],
+            "market_orders": ord["orders"],
+        })
+
+    return {
+        "start_date": start_date,
+        "end_date": end_date,
+        "summary": summary,
+        "predictions": predictions,
+    }
+
+
+async def approve_restock_plan(
+    db: Session, plan_id: int, approved_by_id: int
+) -> Optional[RestockPlan]:
+    plan = db.query(RestockPlan).filter(RestockPlan.id == plan_id).first()
+    if not plan:
+        return None
+    if plan.status != RestockPlanStatus.DRAFT:
+        return plan
+
+    plan.status = RestockPlanStatus.APPROVED
+    plan.approved_by = approved_by_id
+    plan.approved_at = datetime.utcnow()
+    db.flush()
+
+    approver = db.query(User).filter(User.id == approved_by_id).first()
+
+    title = f"补栏计划审批通过 - {plan.breed.value}"
+    content = (
+        f"补栏计划#{plan.id}已由{approver.name if approver else f'用户#{approved_by_id}'}审批通过\n"
+        f"品种：{plan.breed.value}\n"
+        f"数量：{plan.quantity}头\n"
+        f"目标日期：{plan.target_date.strftime('%Y-%m-%d')}\n"
+        f"原因：{plan.reason or '无'}"
+    )
+
+    await push_to_multiple_roles(
+        db,
+        [UserRole.FARM_MANAGER],
+        NotificationType.RESTOCK_TASK,
+        title,
+        content,
+        plan.id,
+    )
+
+    procurement_users = db.query(User).filter(User.role == UserRole.PROCUREMENT).all()
+    for pu in procurement_users:
+        todo = Todo(
+            category=TodoCategory.LIVESTOCK_RESTOCK,
+            title=f"采购任务：{plan.breed.value} 补栏 {plan.quantity}头",
+            description=content,
+            status=TodoStatus.PENDING,
+            priority=AlertUrgency.HIGH if plan.quantity >= 50 else AlertUrgency.MEDIUM,
+            related_id=plan.id,
+            assignee_id=pu.id,
+            created_by_id=approved_by_id,
+            due_date=plan.target_date - timedelta(days=14),
+        )
+        db.add(todo)
+        await push_notification(
+            db, pu.id, NotificationType.RESTOCK_TASK,
+            f"【采购待办】{plan.breed.value} 补栏 {plan.quantity}头",
+            f"请于{todo.due_date.strftime('%Y-%m-%d') if todo.due_date else '尽快'}前完成采购。\n{content}",
+            plan.id,
+        )
+
+    breeder_users = db.query(User).filter(User.role == UserRole.BREEDER).all()
+    for bu in breeder_users:
+        await push_notification(
+            db, bu.id, NotificationType.RESTOCK_TASK,
+            f"【饲养准备】{plan.breed.value} 新补栏 {plan.quantity}头",
+            f"补栏计划#{plan.id}已通过，将于{plan.target_date.strftime('%Y-%m-%d')}前后到位。\n请提前准备栏舍、饲料和疫苗接种方案。\n{content}",
+            plan.id,
+        )
+
+    db.commit()
+    db.refresh(plan)
+    return plan

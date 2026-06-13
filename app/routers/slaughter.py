@@ -1,5 +1,6 @@
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException
+from datetime import datetime
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models import (
@@ -9,12 +10,14 @@ from app.schemas import (
     GrowthRecordCreate, GrowthRecordOut,
     SlaughterPredictionOut,
     MarketOrderCreate, MarketOrderOut,
-    RestockPlanOut,
+    RestockPlanOut, RestockPlanApprove,
+    SlaughterSummaryOut,
 )
 from app.services.slaughter_predict import (
     run_daily_slaughter_prediction, check_restock_needs,
+    get_slaughter_summary, approve_restock_plan as svc_approve_plan,
 )
-from app.utils.enums import RestockPlanStatus
+from app.utils.enums import RestockPlanStatus, LivestockBreed
 
 router_growth = APIRouter(prefix="/growth", tags=["生长记录"])
 
@@ -76,6 +79,17 @@ async def run_prediction(db: Session = Depends(get_db)):
     }
 
 
+@router_prediction.get("/summary", response_model=SlaughterSummaryOut, summary="出栏预测汇总（按品种+日期范围）")
+def get_prediction_summary(
+    start_date: Optional[datetime] = Query(None, description="预测出栏起始日期"),
+    end_date: Optional[datetime] = Query(None, description="预测出栏结束日期"),
+    breed: Optional[LivestockBreed] = Query(None, description="品种过滤"),
+    db: Session = Depends(get_db),
+):
+    result = get_slaughter_summary(db, start_date=start_date, end_date=end_date, breed=breed)
+    return result
+
+
 @router_prediction.get("/", response_model=List[SlaughterPredictionOut], summary="查询出栏预测列表")
 def list_predictions(
     livestock_id: Optional[int] = None,
@@ -128,8 +142,8 @@ router_restock = APIRouter(prefix="/restock-plan", tags=["补栏计划"])
 
 @router_restock.get("/", response_model=List[RestockPlanOut], summary="查询补栏计划列表")
 def list_restock_plans(
-    breed: Optional[str] = None,
-    status: Optional[str] = None,
+    breed: Optional[LivestockBreed] = Query(None),
+    status: Optional[RestockPlanStatus] = Query(None),
     db: Session = Depends(get_db),
 ):
     query = db.query(RestockPlan)
@@ -148,17 +162,9 @@ def get_restock_plan(plan_id: int, db: Session = Depends(get_db)):
     return plan
 
 
-@router_restock.put("/{plan_id}/approve", summary="审批补栏计划")
-def approve_restock_plan(plan_id: int, approved_by: int, db: Session = Depends(get_db)):
-    plan = db.query(RestockPlan).filter(RestockPlan.id == plan_id).first()
+@router_restock.put("/{plan_id}/approve", response_model=RestockPlanOut, summary="审批补栏计划（采购+饲养员待办自动创建）")
+async def approve_restock_plan_endpoint(plan_id: int, data: RestockPlanApprove, db: Session = Depends(get_db)):
+    plan = await svc_approve_plan(db, plan_id, data.approved_by)
     if not plan:
-        raise HTTPException(status_code=404, detail="补栏计划不存在")
-    if plan.status != RestockPlanStatus.DRAFT:
-        raise HTTPException(status_code=400, detail="补栏计划状态不允许审批")
-    plan.status = RestockPlanStatus.APPROVED
-    plan.approved_by = approved_by
-    from datetime import datetime
-    plan.approved_at = datetime.utcnow()
-    db.commit()
-    db.refresh(plan)
+        raise HTTPException(status_code=404, detail="补栏计划不存在或状态不允许审批")
     return plan

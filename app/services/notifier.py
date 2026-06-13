@@ -1,6 +1,6 @@
 import json
 from datetime import datetime
-from typing import Dict, Set, Optional
+from typing import Dict, Set, Optional, List
 from fastapi import WebSocket
 from sqlalchemy.orm import Session
 from app.models import Notification
@@ -39,6 +39,12 @@ class ConnectionManager:
         for user in users:
             await self.send_to_user(user.id, message)
 
+    async def broadcast_to_roles(self, db: Session, roles: List[UserRole], message: dict):
+        from app.models import User
+        users = db.query(User).filter(User.role.in_(roles)).all()
+        for user in users:
+            await self.send_to_user(user.id, message)
+
 
 manager = ConnectionManager()
 
@@ -68,6 +74,7 @@ async def push_notification(
         "title": title,
         "content": content,
         "related_id": related_id,
+        "notification_id": notification.id,
         "created_at": str(datetime.utcnow()),
     }
     await manager.send_to_user(user_id, message)
@@ -133,3 +140,46 @@ async def push_alert_status_update(db: Session, alert_id: int, status: str, extr
     breeders = db.query(User).filter(User.role == UserRole.BREEDER).all()
     for user in managers + breeders:
         await manager.send_to_user(user.id, message)
+
+
+async def push_feeding_plan_update_to_ws(plan_id: int, action: str, version: int):
+    message = {
+        "type": "feeding_plan_update",
+        "plan_id": plan_id,
+        "action": action,
+        "version": version,
+        "updated_at": str(datetime.utcnow()),
+    }
+    await manager.broadcast_to_roles_default([UserRole.FARM_MANAGER, UserRole.BREEDER, UserRole.VET], message)
+
+
+async def push_todo_update_to_ws(todo_id: int, action: str, status: str):
+    message = {
+        "type": "todo_update",
+        "todo_id": todo_id,
+        "action": action,
+        "status": status,
+        "updated_at": str(datetime.utcnow()),
+    }
+    await manager.broadcast_to_roles_default([UserRole.FARM_MANAGER, UserRole.BREEDER, UserRole.PROCUREMENT], message)
+
+
+def broadcast_to_roles_default(self, roles: List[UserRole], message: dict):
+    from app.models import User
+    from app.database import SessionLocal
+    db = SessionLocal()
+    try:
+        users = db.query(User).filter(User.role.in_(roles)).all()
+        for user in users:
+            import asyncio
+            try:
+                loop = asyncio.get_event_loop()
+                if loop.is_running():
+                    loop.create_task(self.send_to_user(user.id, message))
+            except Exception:
+                pass
+    finally:
+        db.close()
+
+
+ConnectionManager.broadcast_to_roles_default = broadcast_to_roles_default

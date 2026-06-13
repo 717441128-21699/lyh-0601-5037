@@ -9,6 +9,8 @@ from app.utils.enums import (
     AlertUrgency, AlertStatus, VaccineRequestStatus,
     SlaughterPredictionStatus, RestockPlanStatus, UserRole,
     NotificationType, FeedingInstructionStatus,
+    FeedingPlanStatus, FeedingPlanChangeType, AlertTimelineAction,
+    InventoryOperationType, TodoStatus, TodoCategory,
 )
 
 
@@ -24,6 +26,8 @@ class User(Base):
     notifications = relationship("Notification", back_populates="user")
     alert_assignments = relationship("HealthAlert", foreign_keys="HealthAlert.assigned_vet_id", back_populates="assigned_vet")
     escalated_alerts = relationship("HealthAlert", foreign_keys="HealthAlert.escalated_to_id", back_populates="escalated_to")
+    assigned_todos = relationship("Todo", foreign_keys="Todo.assignee_id", back_populates="assignee")
+    todo_creators = relationship("Todo", foreign_keys="Todo.created_by_id", back_populates="created_by")
 
 
 class Livestock(Base):
@@ -40,7 +44,6 @@ class Livestock(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     health_records = relationship("HealthRecord", back_populates="livestock")
-    feeding_plans = relationship("FeedingPlan", back_populates="livestock")
     feeding_instructions = relationship("FeedingInstruction", back_populates="livestock")
     vaccination_records = relationship("VaccinationRecord", back_populates="livestock")
     growth_records = relationship("GrowthRecord", back_populates="livestock")
@@ -63,6 +66,7 @@ class FeedInventory(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     feeding_instructions = relationship("FeedingInstruction", back_populates="feed")
+    inventory_logs = relationship("FeedInventoryLog", back_populates="feed")
 
 
 class VaccineInventory(Base):
@@ -79,13 +83,55 @@ class VaccineInventory(Base):
 
     vaccination_records = relationship("VaccinationRecord", back_populates="vaccine")
     restock_requests = relationship("VaccineRestockRequest", back_populates="vaccine")
+    inventory_logs = relationship("VaccineInventoryLog", back_populates="vaccine")
+
+
+class FeedInventoryLog(Base):
+    __tablename__ = "feed_inventory_logs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    feed_id = Column(Integer, ForeignKey("feed_inventory.id"), nullable=False)
+    operation_type = Column(SAEnum(InventoryOperationType), nullable=False)
+    quantity_kg = Column(Float, nullable=False)
+    before_stock_kg = Column(Float, nullable=False)
+    after_stock_kg = Column(Float, nullable=False)
+    reference_type = Column(String(100))
+    reference_id = Column(Integer)
+    operator_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    remark = Column(Text)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    feed = relationship("FeedInventory", back_populates="inventory_logs")
+    operator = relationship("User", foreign_keys=[operator_id])
+
+
+class VaccineInventoryLog(Base):
+    __tablename__ = "vaccine_inventory_logs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    vaccine_id = Column(Integer, ForeignKey("vaccine_inventory.id"), nullable=False)
+    operation_type = Column(SAEnum(InventoryOperationType), nullable=False)
+    quantity_doses = Column(Integer, nullable=False)
+    before_stock_doses = Column(Integer, nullable=False)
+    after_stock_doses = Column(Integer, nullable=False)
+    locked = Column(Boolean, default=False)
+    reference_type = Column(String(100))
+    reference_id = Column(Integer)
+    operator_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    remark = Column(Text)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    vaccine = relationship("VaccineInventory", back_populates="inventory_logs")
+    operator = relationship("User", foreign_keys=[operator_id])
 
 
 class FeedingPlan(Base):
     __tablename__ = "feeding_plans"
 
     id = Column(Integer, primary_key=True, index=True)
-    livestock_id = Column(Integer, ForeignKey("livestock.id"), nullable=True)
+    name = Column(String(200), nullable=True)
+    version = Column(Integer, nullable=False, default=1)
+    status = Column(SAEnum(FeedingPlanStatus), default=FeedingPlanStatus.ACTIVE)
     breed = Column(SAEnum(LivestockBreed), nullable=False)
     age_days_min = Column(Integer, nullable=False)
     age_days_max = Column(Integer, nullable=False)
@@ -97,8 +143,28 @@ class FeedingPlan(Base):
     daily_premix_kg = Column(Float, nullable=False, default=0.0)
     notes = Column(Text)
     created_at = Column(DateTime, default=datetime.utcnow)
+    created_by = Column(Integer, ForeignKey("users.id"), nullable=True)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
-    livestock = relationship("Livestock", back_populates="feeding_plans")
+    creator = relationship("User", foreign_keys=[created_by])
+    changes = relationship("FeedingPlanChange", back_populates="plan")
+    feeding_instructions = relationship("FeedingInstruction", back_populates="plan")
+
+
+class FeedingPlanChange(Base):
+    __tablename__ = "feeding_plan_changes"
+
+    id = Column(Integer, primary_key=True, index=True)
+    plan_id = Column(Integer, ForeignKey("feeding_plans.id"), nullable=False)
+    change_type = Column(SAEnum(FeedingPlanChangeType), nullable=False)
+    old_values = Column(Text)
+    new_values = Column(Text)
+    description = Column(Text)
+    operator_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    plan = relationship("FeedingPlan", back_populates="changes")
+    operator = relationship("User", foreign_keys=[operator_id])
 
 
 class FeedingInstruction(Base):
@@ -111,11 +177,15 @@ class FeedingInstruction(Base):
     scheduled_time = Column(DateTime, nullable=False)
     status = Column(SAEnum(FeedingInstructionStatus), default=FeedingInstructionStatus.PENDING)
     plan_id = Column(Integer, ForeignKey("feeding_plans.id"), nullable=True)
+    plan_version = Column(Integer, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     executed_at = Column(DateTime, nullable=True)
+    executed_by = Column(Integer, ForeignKey("users.id"), nullable=True)
 
     livestock = relationship("Livestock", back_populates="feeding_instructions")
     feed = relationship("FeedInventory", back_populates="feeding_instructions")
+    plan = relationship("FeedingPlan", back_populates="feeding_instructions")
+    executor = relationship("User", foreign_keys=[executed_by])
 
 
 class HealthRecord(Base):
@@ -136,7 +206,7 @@ class HealthRecord(Base):
     notes = Column(Text)
 
     livestock = relationship("Livestock", back_populates="health_records")
-    vet = relationship("User")
+    vet = relationship("User", foreign_keys=[vet_id])
 
 
 class VaccinationRecord(Base):
@@ -153,7 +223,7 @@ class VaccinationRecord(Base):
 
     livestock = relationship("Livestock", back_populates="vaccination_records")
     vaccine = relationship("VaccineInventory", back_populates="vaccination_records")
-    vet = relationship("User")
+    vet = relationship("User", foreign_keys=[vet_id])
 
 
 class HealthAlert(Base):
@@ -177,6 +247,25 @@ class HealthAlert(Base):
     livestock = relationship("Livestock")
     assigned_vet = relationship("User", foreign_keys=[assigned_vet_id], back_populates="alert_assignments")
     escalated_to = relationship("User", foreign_keys=[escalated_to_id], back_populates="escalated_alerts")
+    timeline = relationship("AlertTimeline", back_populates="alert", order_by="AlertTimeline.created_at.asc()")
+
+
+class AlertTimeline(Base):
+    __tablename__ = "alert_timelines"
+
+    id = Column(Integer, primary_key=True, index=True)
+    alert_id = Column(Integer, ForeignKey("health_alerts.id"), nullable=False)
+    action = Column(SAEnum(AlertTimelineAction), nullable=False)
+    operator_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    from_vet_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    to_vet_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    details = Column(Text)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    alert = relationship("HealthAlert", back_populates="timeline")
+    operator = relationship("User", foreign_keys=[operator_id])
+    from_vet = relationship("User", foreign_keys=[from_vet_id])
+    to_vet = relationship("User", foreign_keys=[to_vet_id])
 
 
 class VaccineRestockRequest(Base):
@@ -223,10 +312,6 @@ class SlaughterPrediction(Base):
     calculation_date = Column(DateTime, nullable=False)
     calculated_at = Column(DateTime, default=datetime.utcnow)
 
-    __table_args__ = (
-        {"sqlite_autoincrement": True},
-    )
-
     livestock = relationship("Livestock", back_populates="slaughter_predictions")
 
 
@@ -257,7 +342,31 @@ class RestockPlan(Base):
     approved_at = Column(DateTime, nullable=True)
 
     market_order = relationship("MarketOrder")
-    approver = relationship("User")
+    approver = relationship("User", foreign_keys=[approved_by])
+
+
+class Todo(Base):
+    __tablename__ = "todos"
+
+    id = Column(Integer, primary_key=True, index=True)
+    category = Column(SAEnum(TodoCategory), nullable=False)
+    title = Column(String(200), nullable=False)
+    description = Column(Text)
+    status = Column(SAEnum(TodoStatus), default=TodoStatus.PENDING)
+    priority = Column(SAEnum(AlertUrgency), default=AlertUrgency.MEDIUM)
+    related_id = Column(Integer, nullable=True)
+    assignee_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    created_by_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    completed_at = Column(DateTime, nullable=True)
+    closed_by_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    closed_at = Column(DateTime, nullable=True)
+    close_remark = Column(Text)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    due_date = Column(DateTime, nullable=True)
+
+    assignee = relationship("User", foreign_keys=[assignee_id], back_populates="assigned_todos")
+    created_by = relationship("User", foreign_keys=[created_by_id], back_populates="todo_creators")
+    closed_by = relationship("User", foreign_keys=[closed_by_id])
 
 
 class Notification(Base):
