@@ -19,7 +19,7 @@ from app.services.notifier import (
 )
 
 
-def create_feeding_plan(
+async def create_feeding_plan(
     db: Session, data: FeedingPlanCreate
 ) -> FeedingPlan:
     plan = FeedingPlan(
@@ -65,6 +65,37 @@ def create_feeding_plan(
     db.add(change)
     db.commit()
     db.refresh(plan)
+
+    breed_label = data.breed.value if isinstance(data.breed, LivestockBreed) else data.breed
+    title = f"饲养方案新增 - 方案#{plan.id} {plan.name or breed_label}"
+    content = (
+        f"方案#{plan.id} 已创建，版本 v1\n"
+        f"适用品种：{breed_label}\n"
+        f"日龄范围：{plan.age_days_min}~{plan.age_days_max}天\n"
+        f"体重范围：{plan.weight_min}~{plan.weight_max}kg\n"
+        f"日用量：粗饲料{plan.daily_roughage_kg}kg | 精饲料{plan.daily_concentrate_kg}kg | "
+        f"矿物质{plan.daily_mineral_kg}kg | 预混料{plan.daily_premix_kg}kg"
+    )
+    await push_to_multiple_roles(
+        db,
+        [UserRole.FARM_MANAGER, UserRole.BREEDER, UserRole.VET],
+        NotificationType.FEEDING_PLAN_CHANGE,
+        title,
+        content,
+        plan.id,
+    )
+    try:
+        await push_feeding_plan_update_to_ws(
+            plan.id, "created", plan.version,
+            breed=breed_label,
+            daily_roughage_kg=plan.daily_roughage_kg,
+            daily_concentrate_kg=plan.daily_concentrate_kg,
+            daily_mineral_kg=plan.daily_mineral_kg,
+            daily_premix_kg=plan.daily_premix_kg,
+        )
+    except Exception:
+        pass
+
     return plan
 
 
@@ -169,7 +200,12 @@ async def update_feeding_plan(
         plan.id,
     )
     try:
-        await push_feeding_plan_update_to_ws(plan.id, "modified", plan.version)
+        await push_feeding_plan_update_to_ws(
+            plan.id, "modified", plan.version,
+            breed=plan.breed.value,
+            changes=changed_fields,
+            change_desc=description,
+        )
     except Exception:
         pass
 
@@ -217,7 +253,11 @@ async def disable_feeding_plan(
         plan.id,
     )
     try:
-        await push_feeding_plan_update_to_ws(plan.id, "disabled", plan.version)
+        await push_feeding_plan_update_to_ws(
+            plan.id, "disabled", plan.version,
+            breed=plan.breed.value,
+            reason=reason,
+        )
     except Exception:
         pass
 

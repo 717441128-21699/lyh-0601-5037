@@ -230,7 +230,7 @@ class HealthAlert(Base):
     __tablename__ = "health_alerts"
 
     id = Column(Integer, primary_key=True, index=True)
-    health_record_id = Column(Integer, ForeignKey("health_records.id"), nullable=False)
+    health_record_id = Column(Integer, ForeignKey("health_records.id"), nullable=True)
     livestock_id = Column(Integer, ForeignKey("livestock.id"), nullable=False)
     urgency = Column(SAEnum(AlertUrgency), nullable=False)
     status = Column(SAEnum(AlertStatus), default=AlertStatus.PENDING)

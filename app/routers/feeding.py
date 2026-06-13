@@ -127,8 +127,8 @@ router_plan = APIRouter(prefix="/feeding-plan", tags=["饲养方案"])
 
 
 @router_plan.post("/", response_model=FeedingPlanOut, summary="创建饲养方案")
-def create_feeding_plan_endpoint(data: FeedingPlanCreate, db: Session = Depends(get_db)):
-    return svc_create_plan(db, data)
+async def create_feeding_plan_endpoint(data: FeedingPlanCreate, db: Session = Depends(get_db)):
+    return await svc_create_plan(db, data)
 
 
 @router_plan.get("/", response_model=List[FeedingPlanOut], summary="查询饲养方案列表")
@@ -138,6 +138,14 @@ def list_feeding_plans_endpoint(
     db: Session = Depends(get_db),
 ):
     return svc_list_plans(db, breed=breed, status=status)
+
+
+@router_plan.get("/livestock/{livestock_id}", response_model=FeedingPlanOut, summary="查询牲畜当前最优饲养方案")
+def get_current_plan(livestock_id: int, db: Session = Depends(get_db)):
+    plan = get_livestock_feeding_plan(db, livestock_id)
+    if not plan:
+        raise HTTPException(status_code=404, detail="未找到匹配的饲养方案")
+    return plan
 
 
 @router_plan.get("/{plan_id}", response_model=FeedingPlanDetailOut, summary="查询饲养方案详情(含变更历史)")
@@ -170,14 +178,6 @@ async def disable_feeding_plan_endpoint(
     plan = await svc_disable_plan(db, plan_id, operator_id=operator_id, reason=reason)
     if not plan:
         raise HTTPException(status_code=404, detail="方案不存在")
-    return plan
-
-
-@router_plan.get("/livestock/{livestock_id}", response_model=FeedingPlanOut, summary="查询牲畜当前最优饲养方案")
-def get_current_plan(livestock_id: int, db: Session = Depends(get_db)):
-    plan = get_livestock_feeding_plan(db, livestock_id)
-    if not plan:
-        raise HTTPException(status_code=404, detail="未找到匹配的饲养方案")
     return plan
 
 

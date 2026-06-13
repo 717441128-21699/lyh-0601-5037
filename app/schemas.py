@@ -283,7 +283,7 @@ class AlertTimelineOut(BaseModel):
 
 class HealthAlertOut(BaseModel):
     id: int
-    health_record_id: int
+    health_record_id: Optional[int] = None
     livestock_id: int
     urgency: AlertUrgency
     status: AlertStatus

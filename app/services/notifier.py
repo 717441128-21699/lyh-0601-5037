@@ -142,7 +142,9 @@ async def push_alert_status_update(db: Session, alert_id: int, status: str, extr
         await manager.send_to_user(user.id, message)
 
 
-async def push_feeding_plan_update_to_ws(plan_id: int, action: str, version: int):
+async def push_feeding_plan_update_to_ws(
+    plan_id: int, action: str, version: int, **extra
+):
     message = {
         "type": "feeding_plan_update",
         "plan_id": plan_id,
@@ -150,6 +152,7 @@ async def push_feeding_plan_update_to_ws(plan_id: int, action: str, version: int
         "version": version,
         "updated_at": str(datetime.utcnow()),
     }
+    message.update(extra)
     await manager.broadcast_to_roles_default([UserRole.FARM_MANAGER, UserRole.BREEDER, UserRole.VET], message)
 
 
