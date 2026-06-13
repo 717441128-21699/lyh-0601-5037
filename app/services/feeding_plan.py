@@ -221,15 +221,33 @@ async def disable_feeding_plan(
     if plan.status == FeedingPlanStatus.DISABLED:
         return plan
 
+    old_status = plan.status.value
+    old_breed = plan.breed.value if isinstance(plan.breed, LivestockBreed) else plan.breed
+    old_daily = {
+        "daily_roughage_kg": plan.daily_roughage_kg,
+        "daily_concentrate_kg": plan.daily_concentrate_kg,
+        "daily_mineral_kg": plan.daily_mineral_kg,
+        "daily_premix_kg": plan.daily_premix_kg,
+    }
+
     plan.status = FeedingPlanStatus.DISABLED
     db.flush()
 
     description = f"停用方案#{plan.id}" + (f"，原因：{reason}" if reason else "")
+    old_values = json.dumps({
+        "status": old_status,
+        "version": plan.version,
+        "breed": old_breed,
+        **old_daily,
+    }, ensure_ascii=False)
+    new_values = json.dumps({
+        "status": FeedingPlanStatus.DISABLED.value,
+    }, ensure_ascii=False)
     change = FeedingPlanChange(
         plan_id=plan.id,
         change_type=FeedingPlanChangeType.DISABLED,
-        old_values=json.dumps({"status": plan.status.value}, ensure_ascii=False),
-        new_values=json.dumps({"status": FeedingPlanStatus.DISABLED.value}, ensure_ascii=False),
+        old_values=old_values,
+        new_values=new_values,
         description=description,
         operator_id=operator_id,
     )
@@ -237,10 +255,14 @@ async def disable_feeding_plan(
     db.commit()
     db.refresh(plan)
 
-    title = f"饲养方案停用 - 方案#{plan.id} {plan.name or plan.breed.value}"
+    title = f"饲养方案停用 - 方案#{plan.id} {plan.name or old_breed}"
     content = (
         f"方案#{plan.id} 已被停用\n"
-        f"适用品种：{plan.breed.value}\n"
+        f"版本：v{plan.version}\n"
+        f"适用品种：{old_breed}\n"
+        f"停用前状态：{old_status}\n"
+        f"停用前日用量：粗饲料{old_daily['daily_roughage_kg']}kg | 精饲料{old_daily['daily_concentrate_kg']}kg | "
+        f"矿物质{old_daily['daily_mineral_kg']}kg | 预混料{old_daily['daily_premix_kg']}kg\n"
         f"停用原因：{reason or '无'}\n"
         f"请及时为相关牲畜调整饲养方案"
     )
@@ -255,8 +277,13 @@ async def disable_feeding_plan(
     try:
         await push_feeding_plan_update_to_ws(
             plan.id, "disabled", plan.version,
-            breed=plan.breed.value,
+            breed=old_breed,
+            old_status=old_status,
             reason=reason,
+            daily_roughage_kg=old_daily["daily_roughage_kg"],
+            daily_concentrate_kg=old_daily["daily_concentrate_kg"],
+            daily_mineral_kg=old_daily["daily_mineral_kg"],
+            daily_premix_kg=old_daily["daily_premix_kg"],
         )
     except Exception:
         pass

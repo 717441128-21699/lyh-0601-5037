@@ -1,6 +1,7 @@
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from app.database import engine, Base
+from app.migrations import migrate_sqlite_tables
 from app.routers import feeding, health, vaccine, slaughter, notification, todo
 from app.services.scheduler import (
     start_scheduler, get_scheduler_info,
@@ -12,6 +13,7 @@ from app.services.scheduler import (
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    migrate_sqlite_tables()
     Base.metadata.create_all(bind=engine)
     start_scheduler()
     yield
